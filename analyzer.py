@@ -22,23 +22,32 @@ def analyze_sentiment(text):
     return result["label"], result["score"]
 
 
-def mask_pattern(text):
-    """이메일, 전화번호를 정규표현식으로 가림"""
-    text = EMAIL_PATTERN.sub("[EMAIL]", text)
-    text = PHONE_PATTERN.sub("[PHONE]", text)
-    return text
-
-
-def mask_entities(text):
-    """NER로 찾은 이름, 기관, 장소를 가림"""
-    entities = ner_pipe(text)
-    # 뒤에서부터 바꿔야 앞쪽 글자 위치가 밀리지 않음
-    for e in sorted(entities, key=lambda x: x["start"], reverse=True):
-        if e["entity_group"] in MASK_TARGETS:
-            text = text[:e["start"]] + f"[{e['entity_group']}]" + text[e["end"]:]
-    return text
+def _overlaps(start, end, spans):
+    """(start, end)가 spans 중 하나와 겹치는지 확인"""
+    return any(start < s_end and end > s_start for s_start, s_end, _ in spans)
 
 
 def mask_text(text):
-    """이메일/전화번호 → 이름/기관/장소 순서로 모두 가림"""
-    return mask_entities(mask_pattern(text))
+    """원본 문장 기준으로 가릴 구간을 모아 한 번에 치환 (이메일/전화번호가 우선)"""
+    # 1) 정규표현식 구간: 이메일 먼저, 전화번호는 이메일과 겹치지 않는 것만
+    email_spans = [(m.start(), m.end(), "[EMAIL]") for m in EMAIL_PATTERN.finditer(text)]
+    phone_spans = [
+        (m.start(), m.end(), "[PHONE]")
+        for m in PHONE_PATTERN.finditer(text)
+        if not _overlaps(m.start(), m.end(), email_spans)
+    ]
+    regex_spans = email_spans + phone_spans
+
+    # 2) NER 구간: 정규표현식 구간과 겹치지 않는 것만
+    ner_spans = [
+        (e["start"], e["end"], f"[{e['entity_group']}]")
+        for e in ner_pipe(text)
+        if e["entity_group"] in MASK_TARGETS
+        and not _overlaps(e["start"], e["end"], regex_spans)
+    ]
+
+    # 3) 뒤에서부터 치환해야 앞쪽 글자 위치가 밀리지 않음
+    spans = sorted(regex_spans + ner_spans, key=lambda s: s[0], reverse=True)
+    for start, end, tag in spans:
+        text = text[:start] + tag + text[end:]
+    return text
